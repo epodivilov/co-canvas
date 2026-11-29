@@ -7,6 +7,7 @@ import { HUB_CMD_ENV, HUB_PORT_ENV } from "./env.ts";
 
 /** Where the bridge looks for a hub, and what it runs when there is none. */
 export interface HubAccess {
+  readonly acquire?: () => Promise<HubInfo>;
   /** Port to look on. Without it, the protocol's default. */
   readonly port?: number;
   /** Directory holding the hub lockfile and room data. Without it, `~/.co-canvas`. */
@@ -39,6 +40,7 @@ const roomsPayload = z.object({
  * no longer there.
  */
 export async function acquireHub(access: HubAccess): Promise<HubInfo> {
+  if (access.acquire !== undefined) return access.acquire();
   try {
     const options: FindOrStartHubOptions = {
       ...(access.port === undefined ? {} : { port: access.port }),

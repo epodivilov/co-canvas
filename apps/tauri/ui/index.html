@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Co-canvas settings</title>
+    <link rel="stylesheet" href="settings.css">
+    <script type="module" src="settings.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Settings</h1>
+      <p id="error" role="alert" hidden></p>
+      <section>
+        <h2>Availability</h2>
+        <label for="mode">Service mode</label>
+        <select id="mode">
+          <option value="on_demand">On demand</option>
+          <option value="app_only">While the app is open</option>
+          <option value="always">Always available</option>
+        </select>
+        <p id="mode-description"></p>
+        <p id="availability"></p>
+        <p id="startup"></p>
+      </section>
+      <section>
+        <h2>Connect an MCP client</h2>
+        <p>Configure a client to connect its agents to your boards. Restart the client after installation.</p>
+        <div id="clients"></div>
+      </section>
+    </main>
+  </body>
+</html>

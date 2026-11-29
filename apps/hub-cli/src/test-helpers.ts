@@ -30,6 +30,7 @@ export interface RunningCli {
 
 export interface SpawnCliOptions {
   env?: Record<string, string>;
+  pipeInput?: boolean;
   /** `"ignore"` discards stdout and stderr, exactly as `findOrStartHub` spawns the hub. */
   discardOutput?: boolean;
 }
@@ -37,7 +38,9 @@ export interface SpawnCliOptions {
 /** Spawns the CLI as its own process, so signals, the lockfile and the log are exercised for real. */
 export function spawnCli(args: readonly string[], options: SpawnCliOptions = {}): RunningCli {
   const child = spawn(process.execPath, ["--experimental-strip-types", cliEntry, ...args], {
-    stdio: options.discardOutput ? "ignore" : ["ignore", "pipe", "pipe"],
+    stdio: options.discardOutput
+      ? "ignore"
+      : [options.pipeInput ? "pipe" : "ignore", "pipe", "pipe"],
     env: { ...process.env, ...options.env },
   });
 

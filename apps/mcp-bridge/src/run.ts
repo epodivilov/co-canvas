@@ -1,5 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { resolveHubCommand, resolveHubPort, resolveOpenCommand } from "./env.ts";
+import type { BridgeOptions } from "./server.ts";
 import { createBridge } from "./server.ts";
 
 // stdout belongs to the MCP stream; anything human-facing goes to stderr.
@@ -21,15 +22,20 @@ const SHUTDOWN_GRACE_MS = 2000;
  * WebSockets does not outlive the client that spoke to it. It resolves once the
  * process is on its way out.
  */
-export async function runBridge(): Promise<void> {
+export async function runBridge(
+  acquireHub?: BridgeOptions["acquireHub"],
+  openCommand?: BridgeOptions["openCommand"],
+  stopped?: Promise<void>,
+): Promise<void> {
   const hubPort = resolveHubPort(process.env);
 
   const bridge = createBridge({
+    ...(acquireHub === undefined ? {} : { acquireHub }),
     ...(hubPort === undefined ? {} : { hubPort }),
     // Resolved per call, not here: an unbuilt hub belongs in the answer to a tool
     // call, not in a bridge that refuses to start.
     hubCommand: () => resolveHubCommand(process.env),
-    openCommand: resolveOpenCommand(process.env),
+    openCommand: openCommand ?? resolveOpenCommand(process.env),
   });
 
   await bridge.connect(new StdioServerTransport());
@@ -60,4 +66,5 @@ export async function runBridge(): Promise<void> {
   // input is watched here rather than left to the transport.
   process.stdin.on("end", () => void shutdown());
   process.stdin.on("close", () => void shutdown());
+  if (stopped !== undefined) void stopped.then(shutdown);
 }

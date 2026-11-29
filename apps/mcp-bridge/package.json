@@ -16,6 +16,7 @@
   ],
   "scripts": {
     "build": "tsdown",
+    "build:binary": "node scripts/build-binary.mjs",
     "dev": "tsdown && node dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },

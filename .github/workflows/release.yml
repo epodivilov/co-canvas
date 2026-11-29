@@ -3,71 +3,217 @@ name: Release
 on:
   push:
     branches: [main]
-    # Most pushes to main are release-irrelevant and this workflow no-ops on them. Both real paths
-    # touch these files: opening/updating the Version PR needs a changeset, and the publish push is
-    # the Version PR merge itself (which deletes the consumed changesets and bumps package.json).
     paths:
       - ".changeset/**"
       - "package.json"
       - "**/package.json"
-
-  # A `paths` miss skips silently, so keep a manual trigger to run a release that was filtered out.
   workflow_dispatch:
 
-# Serialize releases; never cancel a publish mid-flight.
 concurrency:
   group: release-main
   cancel-in-progress: false
 
 permissions:
-  contents: write # create tags + GitHub Releases
-  pull-requests: write # open/update the "Version Packages" PR
-  id-token: write # npm trusted publishing (OIDC) — no long-lived npm token lives in the repo
+  contents: write
+  pull-requests: write
 
 jobs:
-  release:
+  prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # changesets needs full history
-
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
-          registry-url: "https://registry.npmjs.org" # so npm publish targets the public registry
-
-      # npm trusted publishing (OIDC) needs npm >= 11.5.1. Node 24 ships npm 11.x; take the latest
-      # to be safe. No NPM_TOKEN is set — npm exchanges the GitHub OIDC token at publish time.
-      - run: npm install -g npm@latest
-
-      # The three co-canvas-hub binaries are `bun --compile`d by release-publish.sh; bun on PATH.
-      - uses: oven-sh/setup-bun@v2
-
       - run: pnpm install --frozen-lockfile
-
-      # When changesets exist on main → opens/updates the "Version Packages" PR (runs
-      # `changeset version`, bumping only `co-canvas`). When none remain (that PR was merged) →
-      # runs `publish`, which cross-compiles the three hub binaries, cuts the co-canvas GitHub
-      # Release with them attached, and publishes co-canvas to npm via OIDC.
       - uses: changesets/action@v1
         id: changesets
         with:
           version: pnpm changeset version
-          publish: bash scripts/release-publish.sh
-          createGithubReleases: false # release-publish.sh owns release creation
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # changesets/action's `title` input is a static string evaluated before `changeset version`,
-      # so it can't carry the bumped version. Retitle the just-opened/updated PR to name the
-      # package + new version. Skipped on the merge push (no PR number).
-      - name: Title the Version Packages PR with the bumped version
+      - name: Title the Version Packages PR
         if: steps.changesets.outputs.pullRequestNumber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/title-version-pr.sh "${{ steps.changesets.outputs.pullRequestNumber }}"
+      - name: Determine whether the desktop release is needed
+        id: release
+        if: steps.changesets.outputs.hasChangesets == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./apps/cli/package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          tag="co-canvas@$version"
+          if response=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$RUNNER_TEMP/release-error"); then
+            if [ "$(jq -r .draft <<< "$response")" = false ]; then
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/release-error"; then
+              cat "$RUNNER_TEMP/release-error" >&2
+              exit 1
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+            machine: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+      - name: Check signing credentials
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID KEYCHAIN_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "Missing $name" >&2; exit 1; fi
+          done
+          [[ "$APPLE_SIGNING_IDENTITY" == "Developer ID Application:"* ]] || { echo 'A Developer ID Application identity is required' >&2; exit 1; }
+      - run: pnpm install --frozen-lockfile
+      - run: rustup target add "${{ matrix.target }}"
+      - name: Import signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/build.keychain"
+          security default-keychain -s "$RUNNER_TEMP/build.keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/build.keychain"
+          security set-keychain-settings -t 3600 -u "$RUNNER_TEMP/build.keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$RUNNER_TEMP/build.keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/build.keychain"
+          security find-identity -v -p codesigning "$RUNNER_TEMP/build.keychain" | grep -F -- "$APPLE_SIGNING_IDENTITY" >/dev/null
+      - name: Stage and sign bundled executables
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/stage-desktop.mjs "${{ matrix.target }}"
+          cat > "$RUNNER_TEMP/bun-entitlements.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/></dict></plist>
+          PLIST
+          for binary in apps/tauri/resources/bin/co-canvas-hub apps/tauri/resources/bin/co-canvas-mcp; do
+            codesign --force --options runtime --timestamp --entitlements "$RUNNER_TEMP/bun-entitlements.plist" --sign "$APPLE_SIGNING_IDENTITY" "$binary"
+            codesign --verify --strict "$binary"
+          done
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" apps/tauri/resources/bin/co-canvas-runtime
+          codesign --verify --strict apps/tauri/resources/bin/co-canvas-runtime
+      - name: Build, sign and notarize application
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm --dir apps/tauri exec tauri build --target "${{ matrix.target }}" --bundles dmg
+      - name: Notarize and verify DMG
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+          TARGET: ${{ matrix.target }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=("apps/tauri/target/$TARGET/release/bundle/dmg/"*.dmg)
+          [ "${#dmgs[@]}" -eq 1 ] || { echo 'Expected exactly one DMG' >&2; exit 1; }
+          dmg="${dmgs[0]}"
+          xcrun notarytool submit "$dmg" --wait --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          mount="$RUNNER_TEMP/mounted-dmg"
+          mkdir -p "$mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          apps=("$mount/"*.app)
+          [ "${#apps[@]}" -eq 1 ] || { echo 'Expected exactly one app in DMG' >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "${apps[0]}"
+          for binary in "${apps[0]}/Contents/MacOS/"* "${apps[0]}/Contents/Resources/bin/"*; do
+            [ -f "$binary" ] && [ -x "$binary" ] || { echo "Missing executable: $binary" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "$binary"
+            lipo -verify_arch "$MACHINE" "$binary"
+          done
+          spctl --assess --type execute --verbose=2 "${apps[0]}"
+          xcrun stapler validate "${apps[0]}"
+          mkdir -p dist-release
+          cp "$dmg" "dist-release/co-canvas-$VERSION-macos-$ARCH.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.arch }}
+          path: dist-release/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  # Retry only the failed publish job within the seven-day artifact retention window.
+  # Rerunning successful desktop jobs rebuilds signed DMGs with different digests;
+  # the publisher will refuse to replace any previously uploaded draft asset.
+  publish:
+    needs: [prepare, desktop]
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist-release
+          merge-multiple: true
+      - name: Publish validated release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/release-publish.sh

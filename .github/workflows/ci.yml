@@ -48,6 +48,7 @@ jobs:
       - run: pnpm typecheck
 
       - run: pnpm test
+      - run: node --test scripts/release-publish.test.mjs
 
       # e2e lane: Playwright drives the built frontend + a spawned hub/bridge over real stdio.
       # Needs the Chromium browser installed and the prior `pnpm build` (above) on disk.
@@ -55,6 +56,11 @@ jobs:
       - run: pnpm test:e2e
 
       - run: pnpm lint
+
+      - run: cargo fmt --manifest-path desktop/runtime/Cargo.toml --check
+      - run: cargo fmt --manifest-path apps/tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path desktop/runtime/Cargo.toml --all-targets --locked -- -D warnings
+      - run: pnpm desktop:test:runtime
 
       # A PR that changes the versioned `co-canvas` package must ship a changeset (CC-25), so no
       # user-facing change silently drops out of the changelog / version bump. `changeset status

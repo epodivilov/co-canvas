@@ -24,7 +24,7 @@ import {
   createEmbeddedAssetSource,
   createStaticHandler,
 } from "./static-files.ts";
-import { attachConnection, toBytes } from "./sync.ts";
+import { attachConnection, replayClosedConnection, toBytes } from "./sync.ts";
 
 /** WebSocket paths under this prefix address a room. Nothing else upgrades. */
 const SYNC_PREFIX = "/sync/";
@@ -97,6 +97,8 @@ export interface Hub {
    * off disk.
    */
   stop(): Promise<void>;
+  /** Stops only if no board peer or accepted HTTP request is active. */
+  stopIfIdle(idleMs: number): Promise<void> | null;
   /** Base URL while running, `null` otherwise. */
   readonly url: string | null;
   /** Resolved data directory. */
@@ -158,13 +160,25 @@ export function createHub(options: HubOptions = {}): Hub {
   });
   const sockets = new WebSocketServer({ noServer: true });
 
+  let activeRequests = 0;
+  let lastActivity = Date.now();
+  const activeWork = new Set<Promise<void>>();
+  const pendingConnections = new Set<Promise<void>>();
   const server = createServer((request, response) => {
-    handleRequest(request, response).catch(() => {
-      if (!response.headersSent) {
-        response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-      }
-      response.end("internal error");
-    });
+    activeRequests++;
+    const work = handleRequest(request, response)
+      .catch(() => {
+        if (!response.headersSent) {
+          response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+        }
+        response.end("internal error");
+      })
+      .finally(() => {
+        activeRequests--;
+        lastActivity = Date.now();
+        activeWork.delete(work);
+      });
+    activeWork.add(work);
   });
 
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -226,6 +240,9 @@ export function createHub(options: HubOptions = {}): Hub {
 
     const slug = pathname.slice(SYNC_PREFIX.length);
     sockets.handleUpgrade(request, socket, head, (webSocket) => {
+      webSocket.once("close", () => {
+        lastActivity = Date.now();
+      });
       // Validated after the handshake so the client reads a close code instead
       // of an opaque reset. No slug is ever substituted for a missing one: a
       // bare `/sync/` is an error, not an unnamed room everyone shares.
@@ -254,22 +271,31 @@ export function createHub(options: HubOptions = {}): Hub {
       webSocket.on("message", onEarlyMessage);
       webSocket.once("close", onEarlyClose);
 
-      rooms.obtain(slug).then(
-        (room) => {
-          webSocket.off("message", onEarlyMessage);
-          webSocket.off("close", onEarlyClose);
-          // A peer that went away while the room was being read has nothing to
-          // attach to; its socket is already on its way out and is left to
-          // finish its closing handshake.
-          if (closed || webSocket.readyState !== WebSocket.OPEN) return;
-          attachConnection(room, webSocket, backlog);
-        },
-        (error: unknown) => {
-          webSocket.off("message", onEarlyMessage);
-          webSocket.off("close", onEarlyClose);
-          webSocket.close(CLOSE_INTERNAL_ERROR, roomFailureReason(error));
-        },
-      );
+      const pending = rooms
+        .obtain(slug)
+        .then(
+          (room) => {
+            webSocket.off("message", onEarlyMessage);
+            webSocket.off("close", onEarlyClose);
+            // A peer that went away while the room was being read has nothing to
+            // attach to; its socket is already on its way out and is left to
+            // finish its closing handshake.
+            if (closed || webSocket.readyState !== WebSocket.OPEN) {
+              replayClosedConnection(room, webSocket, backlog);
+              return;
+            }
+            attachConnection(room, webSocket, backlog);
+          },
+          (error: unknown) => {
+            webSocket.off("message", onEarlyMessage);
+            webSocket.off("close", onEarlyClose);
+            webSocket.close(CLOSE_INTERNAL_ERROR, roomFailureReason(error));
+          },
+        )
+        .finally(() => {
+          pendingConnections.delete(pending);
+        });
+      pendingConnections.add(pending);
     });
   });
 
@@ -280,9 +306,7 @@ export function createHub(options: HubOptions = {}): Hub {
     // `server.close()` stops accepting and waits for connections to end, but an
     // upgraded socket never ends on its own — the peers have to be sent away
     // first or the port would stay bound.
-    for (const webSocket of sockets.clients) webSocket.close(CLOSE_GOING_AWAY, "hub stopping");
-
-    await new Promise<void>((resolve, reject) => {
+    const closed = new Promise<void>((resolve, reject) => {
       let settled = false;
       let forceClose: NodeJS.Timeout | undefined;
       const finish = (error?: Error): void => {
@@ -304,11 +328,17 @@ export function createHub(options: HubOptions = {}): Hub {
       // `server.close()` has already stopped the server listening — so stop()
       // resolves rather than waiting forever. On the normal Node path this timer
       // is cleared before it fires and the close stays fully graceful.
-      forceClose = setTimeout(() => {
-        server.closeAllConnections?.();
-        finish();
-      }, RELEASE_GRACE_MS);
+      void Promise.allSettled(pendingConnections).then(() => {
+        for (const webSocket of sockets.clients) webSocket.close(CLOSE_GOING_AWAY, "hub stopping");
+        if (settled) return;
+        forceClose = setTimeout(() => {
+          server.closeAllConnections?.();
+          finish();
+        }, RELEASE_GRACE_MS);
+      });
     });
+    await closed;
+    await Promise.allSettled(pendingConnections);
   }
 
   async function start(): Promise<string> {
@@ -349,6 +379,7 @@ export function createHub(options: HubOptions = {}): Hub {
     if (url === null) return;
 
     await releasePort();
+    await Promise.all(activeWork);
 
     try {
       // Rooms go with the hub they belonged to. Each one owns an `Awareness`
@@ -367,6 +398,11 @@ export function createHub(options: HubOptions = {}): Hub {
   return {
     start,
     stop,
+    stopIfIdle(idleMs) {
+      if (activeRequests > 0 || sockets.clients.size > 0 || Date.now() - lastActivity < idleMs)
+        return null;
+      return stop();
+    },
     get url() {
       return url;
     },

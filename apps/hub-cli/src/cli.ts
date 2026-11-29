@@ -85,7 +85,7 @@ export async function runHubCli(deps: CliDeps): Promise<void> {
   // being ready, which would fall through to Node's default and skip the
   // graceful stop. (The lockfile is written first so any later clear happens
   // after the write, never racing it.)
-  installShutdown(hub, options);
+  installShutdown(hub, options, deps.env.CO_CANVAS_MANAGED_PARENT === "1");
 
   const startup = `listening on ${url} (pid ${process.pid}, data ${options.dataDir}, ${describeIdle(options.idleTimeoutMs)})`;
   process.stderr.write(`co-canvas hub ${startup}\n`);
@@ -108,7 +108,7 @@ function hubOptionsFrom(options: ResolvedOptions, defaultStatic: StaticDefault):
  * Wires the deliberate exits — `SIGINT`, `SIGTERM`, idle shutdown — to a single
  * graceful stop, and arms the idle timer.
  */
-function installShutdown(hub: Hub, options: ResolvedOptions): void {
+function installShutdown(hub: Hub, options: ResolvedOptions, managedParent: boolean): void {
   let shuttingDown: Promise<void> | null = null;
   let idleTimer: NodeJS.Timeout | null = null;
 
@@ -129,16 +129,17 @@ function installShutdown(hub: Hub, options: ResolvedOptions): void {
     idleTimer.unref();
   }
 
-  function shutdown(reason: string): Promise<void> {
+  function shutdown(reason: string, pendingStop?: Promise<void>): Promise<void> {
     if (shuttingDown !== null) return shuttingDown;
     shuttingDown = (async () => {
       clearIdle();
+      if (managedParent) process.stdin.destroy();
       // The lockfile goes before the port is released: it narrows the window in
       // which a client probes a hub that has already decided to exit. It cannot
       // close it — the caller re-acquires a hub on its next tool call.
       await clearHubLock(options.dataDir);
       try {
-        await hub.stop();
+        await (pendingStop ?? hub.stop());
         await appendHubLog(options.dataDir, `shutdown (${reason})`);
         process.exitCode = 0;
       } catch (error) {
@@ -153,6 +154,27 @@ function installShutdown(hub: Hub, options: ResolvedOptions): void {
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => void shutdown(signal));
+  }
+
+  if (managedParent) {
+    let input = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk: string) => {
+      input += chunk;
+      let newline = input.indexOf("\n");
+      while (newline !== -1) {
+        const command = input.slice(0, newline);
+        input = input.slice(newline + 1);
+        if (command === "idle") {
+          const pendingStop = hub.stopIfIdle(60_000);
+          process.stdout.write(pendingStop === null ? "busy\n" : "stopping\n");
+          if (pendingStop !== null) void shutdown("idle", pendingStop);
+        }
+        newline = input.indexOf("\n");
+      }
+    });
+    process.stdin.once("end", () => void shutdown("parent exited"));
+    process.stdin.resume();
   }
 
   // An open browser tab is a connected peer, and a peer keeps the hub. The timer

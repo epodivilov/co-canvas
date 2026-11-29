@@ -1,5 +1,7 @@
 import * as decoding from "lib0/decoding";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { Awareness } from "y-protocols/awareness";
 import {
   messageYjsSyncStep2,
   messageYjsUpdate,
@@ -9,7 +11,9 @@ import {
 import * as Y from "yjs";
 import type { Hub } from "./index.ts";
 import { createHub } from "./index.ts";
+import { createRoom, replayClosedConnection } from "./sync.ts";
 import {
+  awarenessFrame,
   createClientPool,
   createDataDirPool,
   MESSAGE_SYNC,
@@ -18,6 +22,25 @@ import {
   syncFrame,
   waitFor,
 } from "./test-helpers.ts";
+
+it("retains buffered document updates without replaying awareness from a closed peer", () => {
+  const room = createRoom("alpha");
+  const doc = new Y.Doc();
+  const awareness = new Awareness(doc);
+  awareness.setLocalState({ user: { name: "gone" } });
+  doc.getMap("board").set("shape", "rect");
+  const socket = { readyState: WebSocket.CLOSED, close() {} } as WebSocket;
+  replayClosedConnection(room, socket, [
+    awarenessFrame(awareness),
+    syncFrame((encoder) => writeUpdate(encoder, Y.encodeStateAsUpdate(doc))),
+  ]);
+  expect(room.doc.getMap("board").get("shape")).toBe("rect");
+  expect(room.awareness.getStates().size).toBe(0);
+  awareness.destroy();
+  doc.destroy();
+  room.awareness.destroy();
+  room.doc.destroy();
+});
 
 describe("document sync", () => {
   const clients = createClientPool();

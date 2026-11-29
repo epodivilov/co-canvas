@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Co-canvas",
+  "version": "../cli/package.json",
+  "identifier": "dev.cocanvas.app",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost",
+      "capabilities": [
+        {
+          "identifier": "settings",
+          "windows": ["settings"],
+          "permissions": [
+            "allow-availability-status",
+            "allow-set-availability",
+            "allow-mcp-client-configs",
+            "allow-install-mcp-client",
+            "allow-startup-error"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg"],
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "resources": { "resources/bin": "bin", "resources/installation.json": "installation.json" }
+  }
+}

@@ -142,6 +142,41 @@ describe("hub CLI process", () => {
     expect(existsSync(join(dataDir, "hub.lock"))).toBe(false);
   });
 
+  it("stops cleanly when its managing runtime loses the input pipe", async () => {
+    const dataDir = await dataDirs.create();
+    const port = await freePort();
+    const cli = clis.spawn(["--port", String(port), "--data-dir", dataDir, "--idle-timeout", "0"], {
+      env: { CO_CANVAS_MANAGED_PARENT: "1" },
+      pipeInput: true,
+    });
+    await waitForReady(dataDir);
+    cli.child.stdin?.end();
+    expect((await cli.waitExit()).code).toBe(0);
+    expect(existsSync(join(dataDir, "hub.lock"))).toBe(false);
+    expect(await isHealthy(port)).toBe(false);
+  });
+
+  it("defers a managed idle stop while a board peer is connected", async () => {
+    const dataDir = await dataDirs.create();
+    const port = await freePort();
+    const cli = clis.spawn(["--port", String(port), "--data-dir", dataDir, "--idle-timeout", "0"], {
+      env: { CO_CANVAS_MANAGED_PARENT: "1" },
+      pipeInput: true,
+    });
+    await waitForReady(dataDir);
+    const peer = await openRawPeer(port, "managed-idle");
+    await waitFor(async () => (await peerCount(port)) === 1);
+    cli.child.stdin?.write("idle\n");
+    await waitFor(() => cli.stdout().includes("busy\n"));
+    expect(await isHealthy(port)).toBe(true);
+    peer.close();
+    await waitFor(async () => (await peerCount(port)) === 0);
+    cli.child.stdin?.write("idle\n");
+    await waitFor(() => cli.stdout().match(/busy\n/g)?.length === 2);
+    cli.child.kill("SIGTERM");
+    expect((await cli.waitExit()).code).toBe(0);
+  }, 15_000);
+
   it("removes the lockfile on idle shutdown (R2, R4)", async () => {
     const dataDir = await dataDirs.create();
     const port = await freePort();

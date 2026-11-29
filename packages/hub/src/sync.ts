@@ -167,6 +167,21 @@ export function attachConnection(
   }
 }
 
+export function replayClosedConnection(
+  room: Room,
+  socket: WebSocket,
+  backlog: readonly Uint8Array[],
+): void {
+  const connection: Connection = { socket, controlledIds: new Set() };
+  for (const frame of backlog) {
+    try {
+      if (decoding.readVarUint(decoding.createDecoder(frame)) === MESSAGE_SYNC) {
+        handleMessage(room, connection, frame);
+      }
+    } catch {}
+  }
+}
+
 function handleMessage(room: Room, connection: Connection, message: Uint8Array): void {
   try {
     const decoder = decoding.createDecoder(message);

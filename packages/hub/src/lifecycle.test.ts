@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { Hub } from "./index.ts";
 import { createHub } from "./index.ts";
@@ -109,5 +109,25 @@ describe("lifecycle", () => {
     await hub.stop();
 
     await expect(rawGet(url, "/health")).rejects.toMatchObject({ code: "ECONNREFUSED" });
+  });
+
+  it("waits for the full idle period after a board peer disconnects", async () => {
+    let now = 100_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      hub = createHub({ port: 0, dataDir: await dataDirs.create() });
+      const url = await hub.start();
+      const peer = await openRawClient(url, "/sync/alpha");
+      expect(hub.stopIfIdle(60_000)).toBeNull();
+      peer.close();
+      await waitFor(() => peer.socket.readyState === WebSocket.CLOSED);
+      now += 59_999;
+      expect(hub.stopIfIdle(60_000)).toBeNull();
+      now += 1;
+      await hub.stopIfIdle(60_000);
+      expect(hub.url).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

@@ -19,6 +19,9 @@
     "format": "biome format --write .",
     "test": "vitest run",
     "test:e2e": "pnpm --filter @co-canvas/web test:e2e",
+    "desktop:stage": "node scripts/stage-desktop.mjs",
+    "desktop:test:runtime": "cargo test --manifest-path desktop/runtime/Cargo.toml --locked",
+    "desktop:test:mcp": "vitest run apps/mcp-bridge/src/runtime.test.ts",
     "check": "biome check . && pnpm -r typecheck && pnpm test",
     "changeset": "changeset"
   },
