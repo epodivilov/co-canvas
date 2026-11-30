@@ -306,16 +306,28 @@ fn acquire(
             }
             Err(error) => return Err(error.into()),
         };
-        stream
-            .set_read_timeout(None)
-            .map_err(|error| io_context("clear runtime read timeout", error))?;
-        stream
-            .set_write_timeout(None)
-            .map_err(|error| io_context("clear runtime write timeout", error))?;
         let url = response["url"]
             .as_str()
             .ok_or("runtime returned no hub URL")?;
         return Ok((stream, validate_hub_url(url)?.to_string()));
+    }
+}
+
+fn wait_for_disconnect(stream: &mut UnixStream) {
+    let mut buffer = [0; 1];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
     }
 }
 
@@ -410,8 +422,7 @@ fn main() {
             let runtime_stopped = Arc::new(AtomicBool::new(false));
             let stopped = runtime_stopped.clone();
             thread::spawn(move || {
-                let mut buffer = [0; 1];
-                while matches!(lease_observer.read(&mut buffer), Ok(n) if n > 0) {}
+                wait_for_disconnect(&mut lease_observer);
                 stopped.store(true, Ordering::SeqCst);
                 handle.exit(0);
             });
@@ -499,6 +510,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_lease_survives_read_timeouts_until_peer_disconnects() {
+        let (mut lease, peer) = UnixStream::pair().unwrap();
+        lease
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let watcher = thread::spawn(move || {
+            wait_for_disconnect(&mut lease);
+            sender.send(()).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(150)).is_err());
+        drop(peer);
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        watcher.join().unwrap();
+    }
 
     #[test]
     fn missing_runtime_error_identifies_the_failed_operation() {
