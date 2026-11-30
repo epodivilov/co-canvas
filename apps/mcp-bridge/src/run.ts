@@ -1,5 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { resolveHubCommand, resolveHubPort, resolveOpenCommand } from "./env.ts";
+import { openInBrowser } from "./opener.ts";
 import type { BridgeOptions } from "./server.ts";
 import { createBridge } from "./server.ts";
 
@@ -26,6 +27,7 @@ export async function runBridge(
   acquireHub?: BridgeOptions["acquireHub"],
   openCommand?: BridgeOptions["openCommand"],
   stopped?: Promise<void>,
+  desktop = false,
 ): Promise<void> {
   const hubPort = resolveHubPort(process.env);
 
@@ -36,6 +38,9 @@ export async function runBridge(
     // call, not in a bridge that refuses to start.
     hubCommand: () => resolveHubCommand(process.env),
     openCommand: openCommand ?? resolveOpenCommand(process.env),
+    ...(desktop
+      ? { appOpen: () => openInBrowser(openCommand ?? resolveOpenCommand(process.env)) }
+      : {}),
   });
 
   await bridge.connect(new StdioServerTransport());

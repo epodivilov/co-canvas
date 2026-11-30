@@ -52,7 +52,6 @@ struct State {
     stopping: bool,
     streams: Vec<(u64, UnixStream)>,
     next_stream: u64,
-    idle_check_failed: bool,
 }
 
 fn main() {
@@ -125,7 +124,6 @@ fn run() -> io::Result<()> {
         stopping: false,
         streams: Vec::new(),
         next_stream: 0,
-        idle_check_failed: false,
     }));
     if mode == Mode::Always {
         let mut state = state.lock().unwrap();
@@ -140,21 +138,12 @@ fn run() -> io::Result<()> {
                 && !TERMINATING.load(Ordering::Relaxed)
                 && state.mode == Mode::OnDemand
                 && should_stop(&state)
-                && !state.idle_check_failed
+                && try_idle_stop(&mut state)
             {
-                match request_idle_stop(&mut state) {
-                    Ok(true) => {
-                        if let Some(mut child) = state.child.take() {
-                            child.wait()?;
-                        }
-                        break;
-                    }
-                    Ok(false) => state.idle_since = Instant::now() - Duration::from_secs(59),
-                    Err(error) => {
-                        eprintln!("co-canvas runtime: idle shutdown disabled: {error}");
-                        state.idle_check_failed = true;
-                    }
+                if let Some(mut child) = state.child.take() {
+                    child.wait()?;
                 }
+                break;
             }
             if state.stopping
                 || TERMINATING.load(Ordering::Relaxed)
@@ -546,6 +535,19 @@ fn request_idle_stop(state: &mut State) -> io::Result<bool> {
     }
 }
 
+fn try_idle_stop(state: &mut State) -> bool {
+    match request_idle_stop(state) {
+        Ok(true) => true,
+        result => {
+            if let Err(error) = result {
+                eprintln!("co-canvas runtime: idle check failed; retrying: {error}");
+            }
+            state.idle_since = Instant::now() - Duration::from_secs(59);
+            false
+        }
+    }
+}
+
 fn terminate(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
@@ -597,7 +599,6 @@ mod tests {
             stopping: false,
             streams: Vec::new(),
             next_stream: 0,
-            idle_check_failed: false,
         };
         assert!(should_stop(&state));
         state.clients = 1;
@@ -619,7 +620,7 @@ mod tests {
         let child = Command::new("sh")
             .args([
                 "-c",
-                "read first; printf 'busy\\n'; read second; printf 'stopping\\n'",
+                "read first; printf 'invalid\\n'; read second; printf 'busy\\n'; read third; printf 'stopping\\n'",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -637,10 +638,16 @@ mod tests {
             stopping: false,
             streams: Vec::new(),
             next_stream: 0,
-            idle_check_failed: false,
         };
-        assert!(!request_idle_stop(&mut state).unwrap());
-        assert!(request_idle_stop(&mut state).unwrap());
+        assert!(!try_idle_stop(&mut state));
+        assert!(!should_stop(&state));
+        state.idle_since = Instant::now() - Duration::from_secs(61);
+        assert!(should_stop(&state));
+        assert!(!try_idle_stop(&mut state));
+        assert!(!should_stop(&state));
+        state.idle_since = Instant::now() - Duration::from_secs(61);
+        assert!(should_stop(&state));
+        assert!(try_idle_stop(&mut state));
         assert!(state.child.as_mut().unwrap().wait().unwrap().success());
     }
 }

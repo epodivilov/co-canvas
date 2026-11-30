@@ -4,7 +4,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { runBridge } from "./run.ts";
-import { connectRuntime } from "./runtime.ts";
+import { lazyRuntime } from "./runtime.ts";
 
 const directory = join(homedir(), "Library", "Application Support", "dev.cocanvas.app", "runtime");
 const bin = dirname(process.execPath);
@@ -14,7 +14,7 @@ try {
   const digest = createHash("sha256")
     .update(await readFile(installation))
     .digest("hex");
-  const lease = await connectRuntime(
+  const lease = lazyRuntime(
     directory,
     () => {
       const child = spawn(
@@ -34,6 +34,7 @@ try {
       args: ["-n", "-a", join(bin, "../../.."), "--args"],
     },
     lease.stopped,
+    true,
   );
 } catch (error) {
   process.stderr.write(`co-canvas mcp: ${String(error)}\n`);

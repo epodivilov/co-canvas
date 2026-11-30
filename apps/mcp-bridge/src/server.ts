@@ -17,6 +17,7 @@ import { assertRoomSlug } from "./slug.ts";
 
 export interface BridgeOptions {
   readonly acquireHub?: () => Promise<HubInfo>;
+  readonly appOpen?: () => Promise<boolean>;
   /** Port to look for a hub on. Without it, the protocol's default. */
   readonly hubPort?: number;
   /**
@@ -94,6 +95,20 @@ export function createBridge(options: BridgeOptions): Bridge {
   };
 
   const server = new McpServer(SERVER_INFO, { instructions: INSTRUCTIONS });
+
+  if (options.appOpen !== undefined) {
+    const appOpen = options.appOpen;
+    server.registerTool(
+      "app_open",
+      { title: "Open co-canvas", description: "Launch or focus the co-canvas desktop app." },
+      async () => {
+        const opened = await appOpen();
+        return opened
+          ? { content: [{ type: "text", text: "Requested co-canvas app activation." }] }
+          : { isError: true, content: [{ type: "text", text: "Could not launch co-canvas." }] };
+      },
+    );
+  }
 
   // Every tool answers with both a text summary and structured content: a
   // harness that renders only text still shows the human a URL they can click.

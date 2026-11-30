@@ -53,27 +53,17 @@ fn owned(command: &str) -> bool {
         .is_some_and(|name| name == "co-canvas-mcp")
 }
 
-fn owned_key<'a>(
-    entries: impl Iterator<Item = (&'a str, &'a str)>,
-    bridge: &str,
-) -> io::Result<Option<String>> {
+fn owned_key<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<Option<String>> {
     let mut old = None;
-    let mut ambiguous = false;
     for (key, command) in entries {
-        if command == bridge {
-            return Ok(Some(key.to_owned()));
-        }
         if owned(command) {
             if old.is_some() {
-                ambiguous = true;
+                return Err(io::Error::other(
+                    "multiple co-canvas installations found; update configuration manually",
+                ));
             }
             old = Some(key.to_owned());
         }
-    }
-    if ambiguous {
-        return Err(io::Error::other(
-            "multiple co-canvas installations found; update configuration manually",
-        ));
     }
     Ok(old)
 }
@@ -102,6 +92,7 @@ fn classify(text: &str, kind: McpClientKind, bridge: &Path) -> &'static str {
         }
     };
     let mut other = false;
+    let mut matching = false;
     for entry in servers
         .as_object()
         .into_iter()
@@ -115,13 +106,16 @@ fn classify(text: &str, kind: McpClientKind, bridge: &Path) -> &'static str {
                     .get("args")
                     .is_none_or(|args| args.as_array().is_some_and(|a| a.is_empty()))
             {
-                return "configured_for_profile";
+                matching = true;
+            } else {
+                other = true;
             }
-            other = true;
         }
     }
     if other {
         "configured_for_other_profile"
+    } else if matching {
+        "configured_for_profile"
     } else {
         "missing"
     }
@@ -188,14 +182,11 @@ pub fn install_mcp_client(config: &McpClientConfig) -> io::Result<()> {
         let servers = doc["mcp_servers"]
             .as_table_like_mut()
             .ok_or_else(|| io::Error::other("mcp_servers must be a table"))?;
-        let owned_key = owned_key(
-            servers.iter().filter_map(|(key, item)| {
-                item.get("command")
-                    .and_then(|v| v.as_str())
-                    .map(|command| (key, command))
-            }),
-            &bridge,
-        )?;
+        let owned_key = owned_key(servers.iter().filter_map(|(key, item)| {
+            item.get("command")
+                .and_then(|v| v.as_str())
+                .map(|command| (key, command))
+        }))?;
         let mut key = owned_key.clone().unwrap_or_else(|| "co-canvas".into());
         let mut suffix = 2;
         while owned_key.is_none() && servers.contains_key(&key) {
@@ -238,15 +229,12 @@ pub fn install_mcp_client(config: &McpClientConfig) -> io::Result<()> {
         let expected: serde_json::Value =
             serde_json::from_str(&config.config_snippet).map_err(io::Error::other)?;
         let entry = &expected["mcpServers"]["co-canvas"];
-        let owned_key = owned_key(
-            servers.iter().filter_map(|(key, entry)| {
-                entry
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(|command| (key.as_str(), command))
-            }),
-            &bridge,
-        )?;
+        let owned_key = owned_key(servers.iter().filter_map(|(key, entry)| {
+            entry
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|command| (key.as_str(), command))
+        }))?;
         let mut key = owned_key.clone().unwrap_or_else(|| "co-canvas".into());
         let mut suffix = 2;
         while owned_key.is_none() && servers.contains_key(&key) {
@@ -295,6 +283,33 @@ pub fn install_mcp_client(config: &McpClientConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_installation_takes_precedence_over_matching_entries() {
+        let bridge = Path::new("/new/co-canvas-mcp");
+        for (entries, expected) in [
+            (
+                r#""a":{"command":"/new/co-canvas-mcp"}"#,
+                "configured_for_profile",
+            ),
+            (
+                r#""a":{"command":"/new/co-canvas-mcp"},"b":{"command":"/new/co-canvas-mcp"}"#,
+                "configured_for_profile",
+            ),
+            (
+                r#""a":{"command":"/new/co-canvas-mcp"},"b":{"command":"/old/co-canvas-mcp"}"#,
+                "configured_for_other_profile",
+            ),
+            (
+                r#""a":{"command":"/new/co-canvas-mcp","args":["extra"]}"#,
+                "configured_for_other_profile",
+            ),
+            (r#""a":{"command":"/unrelated"}"#, "missing"),
+        ] {
+            let text = format!(r#"{{"mcpServers":{{{entries}}}}}"#);
+            assert_eq!(classify(&text, McpClientKind::Cursor, bridge), expected);
+        }
+    }
 
     #[test]
     fn install_preserves_other_servers_and_rejects_invalid_configs() {

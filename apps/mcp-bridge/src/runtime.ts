@@ -3,6 +3,36 @@ import { join } from "node:path";
 import type { HubInfo } from "@co-canvas/hub-client";
 import { z } from "zod";
 
+export function lazyRuntime(
+  directory: string,
+  start: () => void,
+  identity: { installation: string; version: string; digest: string },
+): { acquire: () => Promise<HubInfo>; stopped: Promise<void> } {
+  let pending: ReturnType<typeof connectRuntime> | undefined;
+  let signalStopped!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    signalStopped = resolve;
+  });
+  return {
+    stopped,
+    async acquire() {
+      if (pending === undefined) {
+        pending = connectRuntime(directory, start, identity).then(
+          (lease) => {
+            void lease.stopped.then(signalStopped);
+            return lease;
+          },
+          (error: unknown) => {
+            pending = undefined;
+            throw error;
+          },
+        );
+      }
+      return (await pending).acquire();
+    },
+  };
+}
+
 export async function connectRuntime(
   directory: string,
   start: () => void,
