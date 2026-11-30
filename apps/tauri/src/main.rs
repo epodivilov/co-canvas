@@ -326,7 +326,10 @@ fn wait_for_disconnect(stream: &mut UnixStream) {
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
                 ) => {}
-            Err(_) => break,
+            Err(error) => {
+                eprintln!("co-canvas: runtime lease read failed: {error}");
+                break;
+            }
         }
     }
 }
@@ -389,6 +392,7 @@ fn main() {
             let (directory, bin, identity, lease, url) = match startup() {
                 Ok(Some(result)) => result,
                 Ok(None) => {
+                    eprintln!("co-canvas: activated an existing window; exiting duplicate process");
                     app.handle().exit(0);
                     return Ok(());
                 }
@@ -423,6 +427,7 @@ fn main() {
             let stopped = runtime_stopped.clone();
             thread::spawn(move || {
                 wait_for_disconnect(&mut lease_observer);
+                eprintln!("co-canvas: runtime lease disconnected; exiting");
                 stopped.store(true, Ordering::SeqCst);
                 handle.exit(0);
             });
@@ -463,6 +468,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        eprintln!("co-canvas: quit requested from tray");
                         app.exit(0);
                     }
                     _ => {}

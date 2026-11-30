@@ -172,7 +172,9 @@ fn run() -> io::Result<()> {
             Ok((stream, _)) => {
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
-                    let _ = serve(stream, state);
+                    if let Err(error) = serve(stream, state) {
+                        eprintln!("co-canvas runtime: connection failed: {error}");
+                    }
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -244,7 +246,6 @@ fn serve(mut stream: UnixStream, state: Arc<Mutex<State>>) -> io::Result<()> {
             if let Err(error) = start_hub(&mut guard) {
                 return reply(&mut stream, json!({"ok":false,"error":error.to_string()}));
             }
-            stream.set_read_timeout(None)?;
             let owned = stream.try_clone()?;
             reply(&mut stream, json!({"ok":true,"url":URL}))?;
             let id = guard.next_stream;
@@ -256,12 +257,7 @@ fn serve(mut stream: UnixStream, state: Arc<Mutex<State>>) -> io::Result<()> {
                 guard.saw_ui = true;
             }
             drop(guard);
-            let mut buffer = [0; 128];
-            while let Ok(n) = stream.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-            }
+            wait_for_disconnect(&mut stream);
             let mut guard = state.lock().unwrap();
             guard.streams.retain(|(stream_id, _)| *stream_id != id);
             guard.clients -= 1;
@@ -324,6 +320,27 @@ fn serve(mut stream: UnixStream, state: Arc<Mutex<State>>) -> io::Result<()> {
         _ => reply(&mut stream, json!({"ok":false,"error":"unknown operation"}))?,
     }
     Ok(())
+}
+
+fn wait_for_disconnect(stream: &mut UnixStream) {
+    let mut buffer = [0; 128];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                eprintln!("co-canvas runtime: lease read failed: {error}");
+                break;
+            }
+        }
+    }
 }
 
 fn reply(stream: &mut UnixStream, mut value: Value) -> io::Result<()> {
@@ -548,6 +565,23 @@ fn terminate(child: &mut Child) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_survives_read_timeouts_until_peer_disconnects() {
+        let (mut lease, peer) = UnixStream::pair().unwrap();
+        lease
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let watcher = thread::spawn(move || {
+            wait_for_disconnect(&mut lease);
+            sender.send(()).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(150)).is_err());
+        drop(peer);
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        watcher.join().unwrap();
+    }
 
     #[test]
     fn mode_policies_follow_client_and_ui_leases() {
