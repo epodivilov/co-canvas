@@ -32,6 +32,7 @@ export function RoomCanvas({ connection, onApi }: RoomCanvasProps) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const [binding, setBinding] = useState<ExcalidrawBinding | null>(null);
   const domRef = useRef<HTMLDivElement>(null);
+  const undoRef = useRef<Y.UndoManager | null>(null);
 
   useEffect(() => {
     const dom = domRef.current;
@@ -45,6 +46,7 @@ export function RoomCanvas({ connection, onApi }: RoomCanvasProps) {
     const undoManager = new Y.UndoManager(connection.yElements, {
       trackedOrigins: new Set([ExcalidrawBinding]),
     });
+    undoRef.current = undoManager;
 
     // Both `excalidrawDom` and `undoManager` or neither: the binding's runtime
     // guard only tests the manager, so passing it alone throws, and passing
@@ -63,6 +65,7 @@ export function RoomCanvas({ connection, onApi }: RoomCanvasProps) {
       onApi(null);
       setBinding(null);
       bound.destroy();
+      undoRef.current = null;
       undoManager.destroy();
     };
   }, [api, connection, onApi]);
@@ -91,7 +94,11 @@ export function RoomCanvas({ connection, onApi }: RoomCanvasProps) {
   const pointerProps = binding === null ? {} : { onPointerUpdate: binding.onPointerUpdate };
 
   return (
-    <div className="room__canvas" ref={domRef}>
+    <div
+      className="room__canvas"
+      ref={domRef}
+      onPointerDownCapture={() => undoRef.current?.stopCapturing()}
+    >
       <Excalidraw
         initialData={readInitialData}
         excalidrawAPI={setApi}
