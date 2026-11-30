@@ -1,0 +1,55 @@
+:root {
+  color-scheme: light dark;
+  font:
+    14px -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+}
+body {
+  margin: 0;
+}
+main {
+  max-width: 720px;
+  margin: auto;
+  padding: 28px;
+}
+section {
+  margin-top: 32px;
+}
+h1 {
+  font-size: 26px;
+}
+h2 {
+  font-size: 18px;
+}
+p {
+  line-height: 1.5;
+}
+select,
+button {
+  font: inherit;
+  padding: 7px 12px;
+}
+label {
+  margin-right: 12px;
+}
+.client {
+  border-top: 1px solid #8885;
+  padding: 12px 0;
+}
+.client header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.client p {
+  overflow-wrap: anywhere;
+}
+pre {
+  overflow: auto;
+  padding: 12px;
+  background: #8882;
+}
+#error {
+  color: #d33;
+}

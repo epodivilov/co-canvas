@@ -5,6 +5,7 @@ import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ExcalidrawBinding } from "y-excalidraw";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import type { RoomConnection } from "./connection.ts";
@@ -200,6 +201,45 @@ describe("RoomCanvas initialData", () => {
       root.render(createElement(RoomCanvas, { connection, onApi: () => {} }));
     });
   };
+
+  it("undoes rapid separate pointer gestures independently", async () => {
+    await mount();
+    const canvasRoot = container.querySelector(".room__canvas") as HTMLElement;
+    const add = (id: string, origin: unknown) => {
+      const entry = new Y.Map<unknown>();
+      entry.set("pos", `a${connection.yElements.length}`);
+      entry.set("el", {
+        id,
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        version: 1,
+        versionNonce: 1,
+        isDeleted: false,
+      });
+      doc.transact(() => connection.yElements.push([entry]), origin);
+    };
+    await act(async () => {
+      canvasRoot.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      add("own-first", ExcalidrawBinding);
+      add("own-first-part", ExcalidrawBinding);
+      add("remote", null);
+      canvasRoot.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      add("own-second", ExcalidrawBinding);
+      container.querySelector<HTMLElement>('[aria-label="Undo"]')?.click();
+    });
+    expect(
+      connection.yElements.toArray().map((entry) => (entry.get("el") as { id: string }).id),
+    ).toEqual(["own-first", "own-first-part", "remote"]);
+    await act(async () => {
+      container.querySelector<HTMLElement>('[aria-label="Undo"]')?.click();
+    });
+    expect(
+      connection.yElements.toArray().map((entry) => (entry.get("el") as { id: string }).id),
+    ).toEqual(["remote"]);
+  });
 
   it("keeps the room when the document arrives before excalidraw finishes loading", async () => {
     await mount();

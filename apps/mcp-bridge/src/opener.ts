@@ -26,10 +26,10 @@ export function platformOpenCommand(platform: NodeJS.Platform = process.platform
  * `xdg-open` exits long before that, and waiting for it would block the tool
  * call on a human.
  */
-export async function openInBrowser(command: CommandSpec, url: string): Promise<boolean> {
+export async function openInBrowser(command: CommandSpec, url?: string): Promise<boolean> {
   let child: ChildProcess;
   try {
-    child = spawn(command.executable, [...command.args, url], {
+    child = spawn(command.executable, [...command.args, ...(url === undefined ? [] : [url])], {
       // Never a shell: the URL is data from outside this process, and a shell
       // would make it an injection surface.
       shell: false,

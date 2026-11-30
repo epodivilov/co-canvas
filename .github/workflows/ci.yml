@@ -11,6 +11,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tauri-native:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Unit checks compile the shell; packaged payloads are validated by release builds.
+      - name: Prepare resource placeholders
+        run: |
+          mkdir -p apps/tauri/resources/bin
+          touch apps/tauri/resources/bin/co-canvas-runtime apps/tauri/resources/bin/co-canvas-hub apps/tauri/resources/bin/co-canvas-mcp
+          printf '{}\n' > apps/tauri/resources/installation.json
+      - run: cargo test --manifest-path apps/tauri/Cargo.toml --locked
+      - run: cargo clippy --manifest-path apps/tauri/Cargo.toml --all-targets --locked -- -D warnings
+
   check:
     # Skip the check on the Changesets "Version Packages" PR (branch `changeset-release/main`) and
     # on its squash-merge into main: both re-run the full check for no new signal. title-version-pr.sh
@@ -48,6 +61,7 @@ jobs:
       - run: pnpm typecheck
 
       - run: pnpm test
+      - run: node --test scripts/release-publish.test.mjs
 
       # e2e lane: Playwright drives the built frontend + a spawned hub/bridge over real stdio.
       # Needs the Chromium browser installed and the prior `pnpm build` (above) on disk.
@@ -55,6 +69,11 @@ jobs:
       - run: pnpm test:e2e
 
       - run: pnpm lint
+
+      - run: cargo fmt --manifest-path desktop/runtime/Cargo.toml --check
+      - run: cargo fmt --manifest-path apps/tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path desktop/runtime/Cargo.toml --all-targets --locked -- -D warnings
+      - run: pnpm desktop:test:runtime
 
       # A PR that changes the versioned `co-canvas` package must ship a changeset (CC-25), so no
       # user-facing change silently drops out of the changelog / version bump. `changeset status

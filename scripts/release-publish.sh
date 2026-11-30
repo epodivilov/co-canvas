@@ -1,150 +1,90 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Custom publish step for changesets/action (CC-25). Runs AFTER a "Version Packages" PR is
-# merged, when no changesets are left on main. co-canvas ships as ONE product: the sole
-# versioned package `co-canvas` (apps/cli) drives everything here — the npm version, the
-# GitHub Release tag, and the three standalone `co-canvas-hub` binary names.
-#
-# Two artifacts per release, each made idempotent independently so a re-run of an already-
-# published version is a no-op:
-#
-#   1. npm — `co-canvas@<ver>` is published to the public registry via npm trusted publishing
-#      (OIDC). The workflow grants `id-token: write` and stores no npm token; npm exchanges the
-#      GitHub OIDC token for a short-lived credential and attaches a provenance attestation
-#      automatically. Skipped when the version is already on npm.
-#
-#   2. GitHub Release — `co-canvas@<ver>`, carrying the `co-canvas-hub` binary for linux-x64,
-#      darwin-arm64 and windows-x64, all cross-compiled from this one Linux runner by
-#      `apps/hub-cli/scripts/build-binary.mjs` (bun `--compile --target=…`). Assembled as a
-#      DRAFT (tag + draft together), the assets uploaded, then un-drafted in one final step —
-#      the only moment it goes live. Any failure in between deletes the draft AND its tag
-#      (gh --cleanup-tag), so an interrupted publish leaves the previous release as "latest".
-#      Skipped when a non-draft release already exists for the version.
-#
-# The first `co-canvas` publish and the npmjs.com trusted-publisher setup are the maintainer's
-# one-time manual steps (out of scope, see CC-25); this runs every automated release after.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT/apps/cli/package.json")"
+TAG="co-canvas@$VERSION"
+SHA="${GITHUB_SHA:?GITHUB_SHA is required}"
+OUT="$ROOT/dist-release"
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SHA="${GITHUB_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD)}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid release version' >&2; exit 1; }
+[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid commit SHA' >&2; exit 1; }
+[ "${GITHUB_ACTIONS:-}" = true ] || { echo 'Release must run in GitHub Actions after both desktop jobs' >&2; exit 1; }
 
-CLI_DIR="$REPO_ROOT/apps/cli"
-HUBCLI_DIR="$REPO_ROOT/apps/hub-cli"
-OUT="$REPO_ROOT/dist-release"
-
-# The bun cross-compile targets, in the order the binaries are attached.
-BUN_TARGETS=(bun-linux-x64 bun-darwin-arm64 bun-windows-x64)
-
-read_version() { node -e 'process.stdout.write(require(process.argv[1]).version)' "$1"; }
-
-# Where build-binary.mjs writes a compiled target (its filename embeds the raw bun target).
-built_path() {
-  local target="$1" ext=""
-  [[ "$target" == bun-windows-* ]] && ext=".exe"
-  echo "$HUBCLI_DIR/binaries/co-canvas-hub-$target$ext"
-}
-
-# The version-stamped, human-platform release asset name for a target.
-asset_name() {
-  local target="$1"
-  case "$target" in
-    bun-linux-x64)    echo "co-canvas-hub-$VER-linux-x64" ;;
-    bun-darwin-arm64) echo "co-canvas-hub-$VER-darwin-arm64" ;;
-    bun-windows-x64)  echo "co-canvas-hub-$VER-windows-x64.exe" ;;
-    *) return 1 ;;
-  esac
-}
-
-# Print the release-notes section for $ver from a changesets CHANGELOG ($file): the lines
-# between the "## <ver>" heading and the next "## " heading.
-extract_notes() {
-  local file="$1" ver="$2"
-  [ -f "$file" ] || return 0
-  awk -v ver="$ver" '
-    $0 == "## " ver { capture = 1; next }
-    capture && /^## / { exit }
-    capture { print }
-  ' "$file"
-}
-
-VER="$(read_version "$CLI_DIR/package.json")"
-TAG="co-canvas@$VER"
-
-# What still needs doing (each artifact checked on its own so a partial prior run is repaired).
-npm_needed=true
-if npm view "co-canvas@$VER" version >/dev/null 2>&1; then
-  npm_needed=false
-  echo "npm already has co-canvas@$VER."
-fi
-
-gh_needed=true
-if gh release view "$TAG" >/dev/null 2>&1 \
-  && [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = "false" ]; then
-  gh_needed=false
-  echo "GitHub Release $TAG already exists."
-fi
-
-if ! $npm_needed && ! $gh_needed; then
-  echo "Nothing to release: $TAG is fully published."
-  exit 0
-fi
-
-echo "To release: $TAG (npm: $npm_needed, github: $gh_needed)"
-
-# Build the frontend, then cross-compile all three hub binaries from this runner. The web
-# build has to precede the compile — build-binary.mjs embeds apps/web/dist into each binary.
-echo "==> Building frontend + cross-compiling hub binaries (${BUN_TARGETS[*]})..."
-pnpm -C "$REPO_ROOT" --filter @co-canvas/web build
-node "$HUBCLI_DIR/scripts/build-binary.mjs" "${BUN_TARGETS[@]}"
-
-# Stage the built binaries under version-stamped names for upload.
-rm -rf "$OUT"
-mkdir -p "$OUT"
-assets=()
-for target in "${BUN_TARGETS[@]}"; do
-  src="$(built_path "$target")"
-  [ -f "$src" ] || { echo "Binary not built: $src" >&2; exit 1; }
-  dst="$OUT/$(asset_name "$target")"
-  cp "$src" "$dst"
-  chmod +x "$dst" 2>/dev/null || true
-  assets+=("$dst")
+assets=("$OUT/co-canvas-$VERSION-macos-arm64.dmg" "$OUT/co-canvas-$VERSION-macos-x64.dmg")
+for asset in "${assets[@]}"; do
+  [ -s "$asset" ] && [ ! -L "$asset" ] || { echo "Missing release asset: $asset" >&2; exit 1; }
 done
 
-# npm — trusted publishing (OIDC): no token, provenance attached automatically. The package's
-# `prepublishOnly` builds its dist (bundling the workspace sources + staging the hub) on the
-# way out, so publishing straight from apps/cli ships a complete tarball.
-if $npm_needed; then
-  echo "==> Publishing co-canvas@$VER to npm (trusted publishing / OIDC)..."
-  ( cd "$CLI_DIR" && npm publish --access public )
-  echo "Published co-canvas@$VER to npm."
-else
-  echo "Skipping npm publish — already present."
+notes="$(mktemp)"
+trap 'rm -f "$notes"' EXIT
+read_release() {
+  gh api --paginate --slurp "repos/${GITHUB_REPOSITORY:?}/releases?per_page=100" | jq -cer --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | if length > 1 then error("multiple releases for tag") elif length == 0 then "" else .[0] end'
+}
+require_draft() {
+  release="$(read_release)"
+  [ -n "$release" ] && [ "$(jq -r .draft <<< "$release")" = true ] || { echo 'Refusing to modify a missing or published release' >&2; exit 1; }
+}
+release="$(read_release)"
+if [ -n "$release" ]; then
+  if [ "$(jq -r .draft <<< "$release")" != true ]; then
+    echo "Release $TAG is already published; leaving it unchanged."
+    exit 0
+  fi
 fi
 
-# GitHub Release — draft, upload, un-draft; roll the tag + draft back on any failure between.
-if $gh_needed; then
-  echo "==> Cutting GitHub Release $TAG with ${#assets[@]} binaries..."
-  notes="$(mktemp)"
-  extract_notes "$CLI_DIR/CHANGELOG.md" "$VER" >"$notes"
-  [ -s "$notes" ] || echo "Release $TAG" >"$notes"
+check_tag() {
+  local refs commit
+  refs="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+  if [ -z "$refs" ]; then
+    echo "Release $TAG has no matching remote tag" >&2
+    exit 1
+  fi
+  commit="$(awk 'END {print $1}' <<< "$refs")"
+  [ "$commit" = "$SHA" ] || { echo "Existing tag $TAG does not point to this commit" >&2; exit 1; }
+}
 
-  # shellcheck disable=SC2317
-  cleanup() { gh release delete "$TAG" --cleanup-tag --yes >/dev/null 2>&1 || true; }
-  trap cleanup ERR
+refs="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+if [ -n "$refs" ]; then
+  check_tag
+else
+  if [ -n "${release:-}" ] && [ "$(jq -r .target_commitish <<< "$release")" != "$SHA" ]; then
+    echo "Draft $TAG has no tag and its target is not this commit" >&2
+    exit 1
+  fi
+  gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
+  check_tag
+fi
 
-  # Clear a stale draft from a prior failed run (we only reach here if not yet published).
-  gh release delete "$TAG" --cleanup-tag --yes >/dev/null 2>&1 || true
+awk -v version="$VERSION" '
+  $0 == "## " version { capture = 1; next }
+  capture && /^## / { exit }
+  capture { print }
+' "$ROOT/apps/cli/CHANGELOG.md" > "$notes"
+[ -s "$notes" ] || printf 'Release %s\n' "$TAG" > "$notes"
 
+if [ -z "${release:-}" ]; then
   gh release create "$TAG" --draft --title "$TAG" --notes-file "$notes" --target "$SHA"
-  for asset in "${assets[@]}"; do
-    gh release upload "$TAG" "$asset" --clobber
-  done
-  gh release edit "$TAG" --draft=false
-
-  trap - ERR
-  echo "Released $TAG"
-  # changesets/action parses "New tag:" lines to populate its published-packages output.
-  echo "New tag: $TAG"
-else
-  echo "Skipping GitHub Release — already exists."
 fi
+check_tag
+require_draft
+(
+  cd "$OUT"
+  sha256sum "$(basename "${assets[0]}")" "$(basename "${assets[1]}")" > SHA256SUMS
+  sha256sum --check SHA256SUMS
+)
+for asset in "${assets[@]}" "$OUT/SHA256SUMS"; do
+  require_draft
+  name="$(basename "$asset")"
+  expected="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+  existing="$(jq -cer --arg name "$name" 'if (.assets | type) != "array" then error("missing release assets") else [.assets[] | select(.name == $name)] | if length > 1 then error("duplicate release asset") elif length == 0 then "" else (.[0].digest // "unavailable") end end' <<< "$release")"
+  if [ -n "$existing" ]; then
+    [ "$existing" = "$expected" ] || { echo "Existing asset $name has a different or unavailable digest; rerun only the failed publish job using the original workflow artifacts within seven days" >&2; exit 1; }
+    echo "Asset $name already matches; skipping."
+  else
+    gh release upload "$TAG" "$asset"
+  fi
+done
+require_draft
+gh release edit "$TAG" --draft=false
+echo "Released $TAG"
