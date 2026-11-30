@@ -268,11 +268,6 @@ export function awarenessFrame(awareness: Awareness): Uint8Array {
   return encoding.toUint8Array(encoder);
 }
 
-/** Counts the timers currently keeping this process's event loop alive. */
-export function activeTimers(): number {
-  return process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
-}
-
 /** Long enough for any honest `stop()`, short enough to beat vitest's hook timeout. */
 export const STOP_BUDGET_MS = 8000;
 

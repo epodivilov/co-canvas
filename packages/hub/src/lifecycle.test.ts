@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import { Awareness } from "y-protocols/awareness";
 import type { Hub } from "./index.ts";
 import { createHub } from "./index.ts";
 import {
-  activeTimers,
   createClientPool,
   createDataDirPool,
   getJson,
@@ -69,37 +69,35 @@ describe("lifecycle", () => {
   });
 
   it("hands back the timers its rooms hold, so the host process can exit (R7)", async () => {
-    hub = createHub({ port: 0, dataDir: await dataDirs.create() });
-    const url = await hub.start();
+    const destroy = vi.spyOn(Awareness.prototype, "destroy");
+    const clear = vi.spyOn(globalThis, "clearInterval");
+    try {
+      hub = createHub({ port: 0, dataDir: await dataDirs.create() });
+      const url = await hub.start();
 
-    // Raw sockets rather than `y-websocket` clients: a provider schedules a
-    // reconnect timer of its own the moment it closes, and waiting that out
-    // would put a sleep in the middle of a timer measurement.
-    const peers = await Promise.all([
-      openRawClient(url, "/sync/alpha"),
-      openRawClient(url, "/sync/beta"),
-    ]);
-    // A room is registered once it has been read off disk, which is a turn of
-    // the event loop after the socket opened.
-    await waitFor(async () => (await liveRooms(url)).length === 2);
-    await expect(getJson(url, "/__rooms")).resolves.toMatchObject({
-      rooms: [{ slug: "alpha" }, { slug: "beta" }],
-    });
-    for (const peer of peers) peer.close();
-    await waitFor(() => peers.every((peer) => peer.socket.readyState === WebSocket.CLOSED));
+      // Raw sockets avoid the provider's reconnect timer during shutdown.
+      const peers = await Promise.all([
+        openRawClient(url, "/sync/alpha"),
+        openRawClient(url, "/sync/beta"),
+      ]);
+      // A room is registered once it has been read off disk, which is a turn of
+      // the event loop after the socket opened.
+      await waitFor(async () => (await liveRooms(url)).length === 2);
+      await expect(getJson(url, "/__rooms")).resolves.toMatchObject({
+        rooms: [{ slug: "alpha" }, { slug: "beta" }],
+      });
+      for (const peer of peers) peer.close();
+      await waitFor(() => peers.every((peer) => peer.socket.readyState === WebSocket.CLOSED));
 
-    const whileRunning = activeTimers();
-    await hub.stop();
-
-    // `activeTimers()` reads a process-wide count, so this is measured as a
-    // delta across `stop()` and unrelated handles cancel out. It does assume the
-    // runner gives each test file its own process — vitest's default — and would
-    // read other files' timers under `pool: "threads"` with `isolate: false`.
-    //
-    // Each room's `Awareness` runs a keepalive interval that only `destroy()`
-    // clears, so a hub that leaves its rooms behind hands back nothing here and
-    // keeps its host process alive after Ctrl-C.
-    expect(whileRunning - activeTimers()).toBe(2);
+      const unrelated = new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await Promise.all([hub.stop(), unrelated]);
+      const rooms = new Set(destroy.mock.contexts as Awareness[]);
+      expect(rooms.size).toBe(2);
+      for (const room of rooms) expect(clear).toHaveBeenCalledWith(room._checkInterval);
+    } finally {
+      clear.mockRestore();
+      destroy.mockRestore();
+    }
   });
 
   it("releases the port it was serving on (R7)", async () => {
