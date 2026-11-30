@@ -37,7 +37,11 @@ struct Identity {
 
 impl Identity {
     fn new(bin: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let installation = fs::canonicalize(bin.join("co-canvas-runtime"))?
+        let runtime = bin.join("co-canvas-runtime");
+        let installation = fs::canonicalize(&runtime)
+            .map_err(|error| {
+                io_context(&format!("locate runtime at {}", runtime.display()), error)
+            })?
             .into_os_string()
             .into_string()
             .map_err(|_| "runtime path is not valid UTF-8")?;
@@ -46,7 +50,12 @@ impl Identity {
             .as_str()
             .ok_or("product version missing")?
             .to_owned();
-        let digest = format!("{:x}", Sha256::digest(fs::read(&installation)?));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(fs::read(&installation).map_err(|error| {
+                io_context(&format!("read runtime at {installation}"), error)
+            })?)
+        );
         Ok(Self {
             installation,
             version,
@@ -56,6 +65,10 @@ impl Identity {
 }
 
 struct StartupError(String);
+
+fn io_context(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
 
 #[tauri::command]
 fn startup_error(error: tauri::State<'_, StartupError>) -> String {
@@ -69,16 +82,23 @@ fn request(stream: &UnixStream, mut value: Value, identity: &Identity) -> Result
     value["digest"] = json!(identity.digest);
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| format!("set runtime read timeout: {error}"))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
-    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-    writeln!(writer, "{value}").map_err(request_io_error)?;
+        .map_err(|error| format!("set runtime write timeout: {error}"))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|error| format!("clone runtime stream for writing: {error}"))?;
+    writeln!(writer, "{value}")
+        .map_err(|error| request_io_error("write runtime request", error))?;
     let mut line = String::new();
-    let count = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?)
-        .read_line(&mut line)
-        .map_err(request_io_error)?;
+    let count = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|error| format!("clone runtime stream for reading: {error}"))?,
+    )
+    .read_line(&mut line)
+    .map_err(|error| request_io_error("read runtime response", error))?;
     if count == 0 {
         return Err("runtime closed during acquisition".into());
     }
@@ -100,14 +120,14 @@ fn request(stream: &UnixStream, mut value: Value, identity: &Identity) -> Result
     Ok(response)
 }
 
-fn request_io_error(error: io::Error) -> String {
+fn request_io_error(operation: &str, error: io::Error) -> String {
     if matches!(
         error.kind(),
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
     ) {
         "runtime closed during acquisition".into()
     } else {
-        error.to_string()
+        format!("{operation}: {error}")
     }
 }
 
@@ -178,14 +198,16 @@ fn activation_label(main: bool, settings: bool) -> Option<&'static str> {
 fn start_activation(app: tauri::AppHandle, directory: &Path) -> io::Result<bool> {
     use fs2::FileExt;
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(directory)?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(directory).map_err(|error| io_context("create runtime directory", error))?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_context("set runtime directory permissions", error))?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(directory.join("ui.lock"))?;
+        .open(directory.join("ui.lock"))
+        .map_err(|error| io_context("open UI activation lock", error))?;
     let socket = directory.join("ui.sock");
     if lock.try_lock_exclusive().is_err() {
         for _ in 0..50 {
@@ -198,10 +220,12 @@ fn start_activation(app: tauri::AppHandle, directory: &Path) -> io::Result<bool>
         return Err(io::Error::other("existing UI did not accept activation"));
     }
     if socket.exists() {
-        fs::remove_file(&socket)?;
+        fs::remove_file(&socket).map_err(|error| io_context("remove stale UI socket", error))?;
     }
-    let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let listener = UnixListener::bind(&socket)
+        .map_err(|error| io_context(&format!("bind UI socket at {}", socket.display()), error))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .map_err(|error| io_context("set UI socket permissions", error))?;
     thread::spawn(move || {
         let _lock = lock;
         for stream in listener.incoming().flatten() {
@@ -240,7 +264,8 @@ fn acquire(
                 let log = fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&log_path)?;
+                    .open(&log_path)
+                    .map_err(|error| io_context("open runtime log", error))?;
                 let mut child = Command::new(bin.join("co-canvas-runtime"))
                     .arg("--directory")
                     .arg(directory)
@@ -249,7 +274,8 @@ fn acquire(
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log))
-                    .spawn()?;
+                    .spawn()
+                    .map_err(|error| io_context("start runtime process", error))?;
                 match wait_for_runtime(&socket, &mut child) {
                     Ok(stream) => stream,
                     Err(error)
@@ -280,8 +306,12 @@ fn acquire(
             }
             Err(error) => return Err(error.into()),
         };
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|error| io_context("clear runtime read timeout", error))?;
+        stream
+            .set_write_timeout(None)
+            .map_err(|error| io_context("clear runtime write timeout", error))?;
         let url = response["url"]
             .as_str()
             .ok_or("runtime returned no hub URL")?;
@@ -327,11 +357,19 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let startup = || -> Result<_, Box<dyn std::error::Error>> {
-                let directory = app.path().app_data_dir()?.join("runtime");
+                let directory = app
+                    .path()
+                    .app_data_dir()
+                    .map_err(|error| format!("resolve application data directory: {error}"))?
+                    .join("runtime");
                 if !start_activation(app.handle().clone(), &directory)? {
                     return Ok(None);
                 }
-                let bin = app.path().resource_dir()?.join("bin");
+                let bin = app
+                    .path()
+                    .resource_dir()
+                    .map_err(|error| format!("resolve application resources: {error}"))?
+                    .join("bin");
                 let identity = Identity::new(&bin)?;
                 let (lease, url) = acquire(&directory, &bin, &identity)?;
                 Ok(Some((directory, bin, identity, lease, url)))
@@ -461,6 +499,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_runtime_error_identifies_the_failed_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = Identity::new(directory.path()).err().unwrap().to_string();
+        assert!(error.contains("locate runtime at"));
+        assert!(error.contains("co-canvas-runtime"));
+    }
 
     #[test]
     fn activation_shows_startup_error_when_main_window_does_not_exist() {

@@ -410,10 +410,19 @@ fn start_hub(state: &mut State) -> io::Result<()> {
         .env("CO_CANVAS_MANAGED_PARENT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("start hub at {}: {error}", state.hub_path.display()),
+            )
+        })?;
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| io::Error::new(error.kind(), format!("check hub process: {error}")))?
+        {
             return Err(io::Error::other(format!(
                 "hub exited during startup: {status}"
             )));
