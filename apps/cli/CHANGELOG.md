@@ -1,5 +1,11 @@
 # co-canvas
 
+## 0.5.0
+
+### Minor Changes
+
+- d66261a: Introduce the macOS desktop application with shared board and MCP runtime.
+
 ## 0.4.0
 
 ### Minor Changes
